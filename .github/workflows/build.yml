@@ -1,0 +1,174 @@
+name: Build PS4 PKG
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create project files
+        run: |
+          python3 - << 'PYEOF'
+          import os, textwrap
+
+          files = {
+          "Makefile": textwrap.dedent("""\
+              TARGET := ps4-browser-pkg
+              TITLE_ID := PSTB00001
+              CONTENT_ID := UP0001-PSTB00001_00-PS4BROWSERPKG00
+
+              OO_PS4_TOOLCHAIN ?= /opt/openorbis
+              CXX := $(OO_PS4_TOOLCHAIN)/bin/orbis-clang++
+              CC := $(OO_PS4_TOOLCHAIN)/bin/orbis-clang
+              LD := $(OO_PS4_TOOLCHAIN)/bin/orbis-ld
+
+              CFLAGS := -isysroot $(OO_PS4_TOOLCHAIN)/sysroot -std=c11 -O2 -Wall
+              LDFLAGS := -isysroot $(OO_PS4_TOOLCHAIN)/sysroot -L$(OO_PS4_TOOLCHAIN)/sysroot/usr/lib
+
+              LIBS := -lSceSysmodule -lSceSystemService -lSceUserService -lSceNet -lSceNetCtl -lSceLibKernel -lSceAppInstUtil -lcurl -lSDL2
+
+              all: $(TARGET).pkg
+
+              $(TARGET).elf: src/main.c src/downloader.c
+                  $(CC) $(CFLAGS) -c src/main.c -o main.o
+                  $(CC) $(CFLAGS) -c src/downloader.c -o downloader.o
+                  $(LD) $(LDFLAGS) main.o downloader.o -o $(TARGET).elf $(LIBS)
+
+              $(TARGET).pkg: $(TARGET).elf
+                  mkdir -p sce_sys
+                  $(OO_PS4_TOOLCHAIN)/bin/orbis-pkg-tool pkg $(TARGET).elf sce_sys $(TARGET).pkg
+
+              clean:
+                  rm -f *.o *.elf *.pkg
+          """),
+
+          "sce_sys/param.sfo": textwrap.dedent("""\
+              <?xml version="1.0" encoding="UTF-8"?>
+              <psf>
+                <dict>
+                  <string key="TITLE">PS4 Browser PKG</string>
+                  <string key="TITLE_ID">PSTB00001</string>
+                  <string key="VERSION">01.00</string>
+                  <string key="CONTENT_ID">UP0001-PSTB00001_00-PS4BROWSERPKG00</string>
+                  <integer key="ATTRIBUTE">-1</integer>
+                  <integer key="ATTRIBUTE2">0</integer>
+                  <integer key="CATEGORY">1</integer>
+                </dict>
+              </psf>
+          """),
+
+          "src/main.c": textwrap.dedent("""\
+              #include <stdio.h>
+              #include <string.h>
+              #include <sys/socket.h>
+              #include <netinet/in.h>
+              #include <arpa/inet.h>
+              #include <unistd.h>
+
+              #include <SceSysmodule.h>
+              #include <SceSystemService.h>
+              #include <SceUserService.h>
+
+              extern int download_file(const char *url, const char *out_path);
+
+              static int start_http_server(int port) {
+                  int s = socket(AF_INET, SOCK_STREAM, 0);
+                  if (s < 0) return -1;
+                  struct sockaddr_in a;
+                  memset(&a, 0, sizeof(a));
+                  a.sin_family = AF_INET;
+                  a.sin_addr.s_addr = INADDR_ANY;
+                  a.sin_port = htons(port);
+                  if (bind(s, (struct sockaddr *)&a, sizeof(a)) < 0) return -1;
+                  listen(s, 1);
+                  return s;
+              }
+
+              int main(void) {
+                  sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
+                  sceSysmoduleLoadModule(SCE_SYSMODULE_HTTP);
+                  sceSysmoduleLoadModule(SCE_SYSMODULE_APPINSTUTIL);
+
+                  int s = start_http_server(8080);
+                  if (s < 0) {
+                      sceSystemServiceLaunchWebBrowser("https://example.com");
+                      return 0;
+                  }
+
+                  char buf[2048];
+                  while (1) {
+                      int c = accept(s, NULL, NULL);
+                      if (c < 0) continue;
+                      int n = read(c, buf, sizeof(buf) - 1);
+                      if (n > 0) {
+                          buf[n] = 0;
+                          char *p = strstr(buf, "GET /");
+                          if (p) {
+                              char url[1024];
+                              sscanf(p + 5, "%1023s", url);
+                              if (strncmp(url, "http", 4) == 0) {
+                                  const char *out = "/user/data/pkg/game.pkg";
+                                  download_file(url, out);
+                              }
+                          }
+                      }
+                      close(c);
+                  }
+
+                  return 0;
+              }
+          """),
+
+          "src/downloader.c": textwrap.dedent("""\
+              #include <stdio.h>
+              #include <curl/curl.h>
+
+              static size_t write_cb(void *ptr, size_t size, size_t nmemb, FILE *stream) {
+                  return fwrite(ptr, size, nmemb, stream);
+              }
+
+              int download_file(const char *url, const char *out_path) {
+                  CURL *curl = curl_easy_init();
+                  if (!curl) return -1;
+                  FILE *fp = fopen(out_path, "wb");
+                  if (!fp) { curl_easy_cleanup(curl); return -2; }
+
+                  curl_easy_setopt(curl, CURLOPT_URL, url);
+                  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
+                  curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
+                  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+                  curl_easy_setopt(curl, CURLOPT_USERAGENT, "PS4-Browser/1.0");
+
+                  CURLcode res = curl_easy_perform(curl);
+                  fclose(fp);
+                  curl_easy_cleanup(curl);
+                  return (res == CURLE_OK) ? 0 : -3;
+              }
+          """)
+          }
+
+          for path, content in files.items():
+              d = os.path.dirname(path)
+              if d:
+                  os.makedirs(d, exist_ok=True)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(content)
+          print("Project files created.")
+          PYEOF
+
+      - name: Setup OpenOrbis Toolchain
+        run: |
+          docker run --rm -v $(pwd):/src -w /src ghcr.io/openorbis/toolchain:latest make
+
+      - name: Upload PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps4-browser-pkg
+          path: ps4-browser-pkg.pkg
+          retention-days: 30
